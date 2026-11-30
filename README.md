@@ -1,1 +1,2 @@
-# Zac-s-Home
+# Zac' Home
+A Vite-based installable smart home dashboard prototype. Import this repository into Bolt and use npm run dev for preview or npm run build for static hosting. No AI generation required for source changes. The hosted version is explicitly demo-only, with browser-local simulated devices and Bluetooth discovery on supported browsers. Actual hardware control and Google Home require a separate authenticated Home Assistant deployment and device-specific integration. Do not expose the earlier local-only server to the internet or commit credentials. No physical devices or Google account linking have been tested.
