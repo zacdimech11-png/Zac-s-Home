@@ -48,6 +48,61 @@ function liveDashboard(){
  if(modes.some(m=>['hs','xy','rgb','rgbw','rgbww'].includes(m))){const label=el('label','Colour'),c=el('input');c.type='color';if(Array.isArray(at.rgb_color))c.value='#'+at.rgb_color.map(v=>Math.max(0,Math.min(255,v)).toString(16).padStart(2,'0')).join('');c.disabled=unavailable||liveBusy;c.onchange=()=>liveAction(d.entity_id,'turn_on',{rgb_color:[1,3,5].map(i=>parseInt(c.value.slice(i,i+2),16))});label.append(c);item.append(label)}
  g.append(item)}
 }
+// MELK-OA10 interoperability: documented FFF0/FFF3 BLE protocol.
+ // https://github.com/wporter82/lotus-lamp-python/blob/main/docs/PROTOCOL.md
+ // https://github.com/Mayukh-D/lantern
+ const bleService=0xfff0,bleWrite=0xfff3;
+ const bleLights=new Map();
+ let bleConnecting=false;
+ async function scanLight(){
+ if(bleConnecting)return;
+ bleConnecting=true;
+ try{
+ if(!navigator.bluetooth)throw Error('Use Chrome or Edge with Bluetooth enabled on a supported device.');
+ const device=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[bleService]});
+ if(!/^MELK-OA10(?:\s|$)/i.test(device.name||'')){notice.textContent='Discovered '+(device.name||'Unnamed device')+' — no matching driver yet.';return}
+ const old=bleLights.get(device.id);
+ if(old?.device.gatt.connected){tab='Dashboard';render();return}
+ const server=await device.gatt.connect();
+ try{
+ const service=await server.getPrimaryService(bleService),characteristic=await service.getCharacteristic(bleWrite);
+ if(!characteristic.properties.writeWithoutResponse&&!characteristic.properties.write)throw Error('Controller has no supported write characteristic.');
+ const entry={device,characteristic,name:old?.name||device.name,busy:false,last:'No commands sent'};
+ bleLights.set(device.id,entry);
+ device.addEventListener('gattserverdisconnected',()=>{if(bleLights.get(device.id)===entry)render()},{once:true});
+ tab='Dashboard';render();notice.textContent='Bluetooth connected. Test your light using the controls below.';
+ }catch(e){device.gatt.disconnect();throw e}
+ }catch(e){notice.textContent='Bluetooth: '+e.message}
+ finally{bleConnecting=false}
+ }
+ async function lightCommand(entry,bytes,description){
+ if(entry.busy)return;
+ if(!entry.device.gatt.connected){notice.textContent='Disconnected. Scan again to reconnect.';return}
+ entry.busy=true;render();
+ try{
+ const packet=Uint8Array.from(bytes);
+ if(entry.characteristic.properties.writeWithoutResponse)await entry.characteristic.writeValueWithoutResponse(packet);
+ else await entry.characteristic.writeValueWithResponse(packet);
+ entry.last=description+' sent (physical response not verified)';
+ log(entry.name+': '+entry.last);
+ }catch(e){notice.textContent='Bluetooth write failed: '+e.message}
+ finally{await new Promise(r=>setTimeout(r,150));entry.busy=false;render()}
+ }
+ function bluetoothDashboard(){
+ if(!bleLights.size)return;
+ const a=section('Direct Bluetooth lights','Real controllers connected to this browser. Commands are not confirmed by the lamp; check the physical response.');
+ for(const [id,d] of bleLights){
+ const item=el('article'),connected=d.device.gatt.connected;
+ item.append(el('h3',d.name),el('p',connected?'Bluetooth connected':'Disconnected'),el('p',d.last));
+ const row=el('div',undefined,'row');
+ const on=btn('Turn on',()=>lightCommand(d,[0x7e,4,4,1,255,255,255,0,0xef],'Power on'));
+ const off=btn('Turn off',()=>lightCommand(d,[0x7e,4,4,0,0,0,255,0,0xef],'Power off'));
+ on.disabled=off.disabled=!connected||d.busy;row.append(on,off);item.append(row);
+ const l=el('label','Brightness (0–100%)'),s=el('input');s.type='range';s.min=0;s.max=100;s.value=50;s.disabled=!connected||d.busy;s.onchange=()=>lightCommand(d,[0x7e,7,1,Number(s.value),255,255,255,0,0xef],'Brightness '+s.value+'%');l.append(s);item.append(l);
+ const cl=el('label','RGB colour'),c=el('input');c.type='color';c.value='#ffffff';c.disabled=!connected||d.busy;c.onchange=()=>lightCommand(d,[0x7e,7,5,3,...[1,3,5].map(i=>parseInt(c.value.slice(i,i+2),16)),16,0xef],'Colour '+c.value);cl.append(c);item.append(cl);
+ item.append(btn('Rename',()=>{const n=prompt('Light name',d.name);if(n?.trim()){d.name=n.trim();render()}}),btn(connected?'Disconnect':'Reconnect',()=>{if(connected){d.device.gatt.disconnect();render()}else scanLight()}),btn('Remove',()=>{if(d.device.gatt.connected)d.device.gatt.disconnect();bleLights.delete(id);render()}));a.append(item)
+ }
+ }
 function appRegistry(){
 const a=section('Connect via application','Register any app you choose. Registration does not grant device access; a compatible API or bridge is still required.');
 let apps=read('zh-apps-v1',[]);if(!Array.isArray(apps))apps=[];
@@ -57,8 +112,8 @@ form.onsubmit=e=>{e.preventDefault();const n=name.value.trim();if(!n)return;let 
 for(const app of apps){const item=el('article');item.append(el('h3',app.name),el('p','Registered · Not connected · No device permissions granted'));if(app.url){try{const p=new URL(app.url);if(p.protocol==='https:')link(item,p.href,'Open application link')}catch{}}item.append(btn('Remove application',()=>{apps=apps.filter(x=>x.id!==app.id);persist();render()}));a.append(item)}
 }
 function render(){main.replaceChildren();nav.replaceChildren();for(const t of ['Dashboard','Connect','Google Home','History','Settings']){const b=btn(t,()=>{tab=t;render()});b.classList.toggle('active',t===tab);nav.append(b)}
-if(tab==='Dashboard'){main.append(el('h2','My home'));liveDashboard();section('Demonstration mode',demo.length+' simulated devices · '+demo.filter(d=>d.on).length+' powered on. These are simulated devices only.');const g=el('div',undefined,'grid');main.append(g);for(const d of demo){const a=el('article');a.append(el('h3',d.name),el('p',d.room+' · '+(d.on?'On':'Off')),btn(d.on?'Turn off':'Turn on',()=>{d.on=!d.on;log('Demo: '+d.name+' '+(d.on?'on':'off'));render()}));const l=el('label','Brightness: '+d.brightness+'%'),s=el('input');s.type='range';s.min=1;s.max=100;s.value=d.brightness;s.oninput=()=>{l.firstChild.textContent='Brightness: '+s.value+'%'};s.onchange=()=>{d.brightness=Number(s.value);log('Demo brightness: '+d.name)};l.append(s);a.append(l);const c=el('input');c.type='color';c.value=d.color;c.onchange=()=>{d.color=c.value;log('Demo colour: '+d.name)};const cl=el('label','Colour ');cl.append(c);a.append(cl);const row=el('div',undefined,'row');row.append(btn('Edit',()=>{const name=prompt('Device name',d.name);if(!name?.trim())return;const room=prompt('Room',d.room);if(room===null)return;d.name=name.trim();d.room=room.trim()||'Unassigned';save();render()}),btn('Remove',()=>{if(confirm('Remove this demo device?')){demo=demo.filter(x=>x.id!==d.id);save();render()}}));a.append(row);g.append(a)}}
-else if(tab==='Connect'){appRegistry();bridgePanel();const a=section('Add a demo device','Create a simulated RGB light.');const f=el('form'),n=el('input'),r=el('input');n.placeholder='Device name';n.required=true;r.placeholder='Room';const b=el('button','Add device');b.type='submit';f.append(n,r,b);f.onsubmit=e=>{e.preventDefault();demo.push({id:crypto.randomUUID(),name:n.value.trim()||'RGB light',room:r.value.trim()||'Unassigned',on:false,brightness:50,color:'#ffffff'});log('Demo device added');tab='Dashboard';render()};a.append(f);const bt=section('Bluetooth discovery','Requires a supported browser and HTTPS. Discovery alone does not grant control.');bt.append(btn('Scan Bluetooth',async()=>{try{if(!navigator.bluetooth)throw Error('Bluetooth discovery is unavailable in this browser');const d=await navigator.bluetooth.requestDevice({acceptAllDevices:true});log('Discovered '+(d.name||'Unnamed device')+' — control protocol not configured')}catch(e){notice.textContent=e.message}}));const ha=section('Wi-Fi and manufacturer apps','Use compatible Home Assistant integrations. Use the bridge connection above to import compatible lights.');link(ha,'https://www.home-assistant.io/integrations/','Browse supported integrations')}
+if(tab==='Dashboard'){main.append(el('h2','My home'));bluetoothDashboard();liveDashboard();section('Demonstration mode',demo.length+' simulated devices · '+demo.filter(d=>d.on).length+' powered on. These are simulated devices only.');const g=el('div',undefined,'grid');main.append(g);for(const d of demo){const a=el('article');a.append(el('h3',d.name),el('p',d.room+' · '+(d.on?'On':'Off')),btn(d.on?'Turn off':'Turn on',()=>{d.on=!d.on;log('Demo: '+d.name+' '+(d.on?'on':'off'));render()}));const l=el('label','Brightness: '+d.brightness+'%'),s=el('input');s.type='range';s.min=1;s.max=100;s.value=d.brightness;s.oninput=()=>{l.firstChild.textContent='Brightness: '+s.value+'%'};s.onchange=()=>{d.brightness=Number(s.value);log('Demo brightness: '+d.name)};l.append(s);a.append(l);const c=el('input');c.type='color';c.value=d.color;c.onchange=()=>{d.color=c.value;log('Demo colour: '+d.name)};const cl=el('label','Colour ');cl.append(c);a.append(cl);const row=el('div',undefined,'row');row.append(btn('Edit',()=>{const name=prompt('Device name',d.name);if(!name?.trim())return;const room=prompt('Room',d.room);if(room===null)return;d.name=name.trim();d.room=room.trim()||'Unassigned';save();render()}),btn('Remove',()=>{if(confirm('Remove this demo device?')){demo=demo.filter(x=>x.id!==d.id);save();render()}}));a.append(row);g.append(a)}}
+else if(tab==='Connect'){appRegistry();bridgePanel();const a=section('Add a demo device','Create a simulated RGB light.');const f=el('form'),n=el('input'),r=el('input');n.placeholder='Device name';n.required=true;r.placeholder='Room';const b=el('button','Add device');b.type='submit';f.append(n,r,b);f.onsubmit=e=>{e.preventDefault();demo.push({id:crypto.randomUUID(),name:n.value.trim()||'RGB light',room:r.value.trim()||'Unassigned',on:false,brightness:50,color:'#ffffff'});log('Demo device added');tab='Dashboard';render()};a.append(f);const bt=section('Bluetooth discovery','Requires a supported browser and HTTPS. Discovery alone does not grant control.');bt.append(btn('Scan Bluetooth',scanLight));const ha=section('Wi-Fi and manufacturer apps','Use compatible Home Assistant integrations. Use the bridge connection above to import compatible lights.');link(ha,'https://www.home-assistant.io/integrations/','Browse supported integrations')}
 else if(tab==='Google Home'){const a=section('Not linked','Google Assistant integration requires a configured Home Assistant instance and official account linking. This website cannot intercept arbitrary voice commands.');link(a,'https://www.home-assistant.io/integrations/google_assistant/','Official Google Assistant setup');section('Example command','Once your light is connected and exposed: Hey Google, set Bedroom RGB to blue.')}
 else if(tab==='History'){section('Command history','Demo actions and discovery messages stored on this browser.');for(const h of history)section(h.text,h.time)}
 else{section('Install Zac’ Home','Open the browser menu and choose Install app or Add to Home Screen where supported.');section('Privacy','Demo data stays in this browser. Never enter access tokens into a public repository.');section('Connection status',bridge?'Bridge connected for this tab.':'No live bridge configured.')}
