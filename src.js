@@ -54,28 +54,48 @@ function liveDashboard(){
  const bleService=0xfff0,bleWrite=0xfff3;
  const bleLights=new Map();
  let bleConnecting=false;
- async function scanLight(){
- if(bleConnecting)return;
- bleConnecting=true;
- try{
- if(!navigator.bluetooth)throw Error('Use Chrome or Edge with Bluetooth enabled on a supported device.');
- const device=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[bleService]});
- if(!/^MELK-OA10(?:\s|$)/i.test(device.name||'')){notice.textContent='Discovered '+(device.name||'Unnamed device')+' — no matching driver yet.';return}
+ let savedLights=read('zh-ble-v1',[]);
+ if(!Array.isArray(savedLights))savedLights=[];
+ function remember(d){savedLights=savedLights.filter(x=>x.id!==d.device.id);savedLights.push({id:d.device.id,name:d.name,hardwareName:d.device.name,auto:d.auto!==false});localStorage.setItem('zh-ble-v1',JSON.stringify(savedLights))}
+ function forget(id){savedLights=savedLights.filter(x=>x.id!==id);localStorage.setItem('zh-ble-v1',JSON.stringify(savedLights))}
+ async function attachLight(device,auto=true){
  const old=bleLights.get(device.id);
- if(old?.device.gatt.connected){tab='Dashboard';render();return}
+ if(old?.device?.gatt?.connected)return;
+ const meta=savedLights.find(x=>x.id===device.id);
  const server=await device.gatt.connect();
  try{
  const service=await server.getPrimaryService(bleService),characteristic=await service.getCharacteristic(bleWrite);
  if(!characteristic.properties.writeWithoutResponse&&!characteristic.properties.write)throw Error('Controller has no supported write characteristic.');
- const entry={device,characteristic,name:old?.name||device.name,busy:false,last:'No commands sent'};
- bleLights.set(device.id,entry);
- device.addEventListener('gattserverdisconnected',()=>{if(bleLights.get(device.id)===entry)render()},{once:true});
- tab='Dashboard';render();notice.textContent='Bluetooth connected. Test your light using the controls below.';
+ const entry={...old,device,characteristic,name:meta?.name||device.name,busy:false,last:'Connected — ready',auto,music:null};
+ bleLights.set(device.id,entry);remember(entry);
+ device.addEventListener('gattserverdisconnected',()=>{if(bleLights.get(device.id)===entry){stopMusic(entry);entry.last='Disconnected';render()}},{once:true});
  }catch(e){device.gatt.disconnect();throw e}
- }catch(e){notice.textContent='Bluetooth: '+e.message}
- finally{bleConnecting=false}
  }
+ async function scanLight(){
+ if(bleConnecting)return;bleConnecting=true;
+ try{
+ if(!navigator.bluetooth)throw Error('Use Chrome or Edge with Bluetooth enabled.');
+ const device=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[bleService]});
+ if(!/^MELK-OA10(?:\s|$)/i.test(device.name||'')){notice.textContent='Discovered '+(device.name||'Unnamed device')+' — no matching driver yet.';return}
+ await attachLight(device);tab='Dashboard';render();notice.textContent='Bluetooth connected and saved.';
+ }catch(e){notice.textContent='Bluetooth: '+e.message}finally{bleConnecting=false}
+ }
+ async function restoreLights(){
+ if(!navigator.bluetooth?.getDevices)return;
+ try{const devices=await navigator.bluetooth.getDevices();
+ for(const meta of savedLights){const device=devices.find(x=>x.id===meta.id);if(!device)continue;
+ if(!bleLights.has(meta.id))bleLights.set(meta.id,{device,name:meta.name,auto:meta.auto,busy:false,last:'Saved — not connected'});
+ render();
+ if(meta.auto!==false)try{await attachLight(device)}catch(e){const entry=bleLights.get(meta.id);if(entry)entry.last='Saved — reconnect when in range';}
+ render();
+ }}catch(e){notice.textContent='Saved Bluetooth permissions unavailable. Reconnect using Scan Bluetooth.'}
+ }
+ function savedOfflinePanel(a){
+ for(const meta of savedLights.filter(x=>!bleLights.has(x.id))){
+ const item=el('article');item.append(el('h3',meta.name),el('p','Saved — browser permission not available'),btn('Reconnect',scanLight),btn('Forget',()=>{forget(meta.id);render()}));a.append(item)
+ }}
  async function lightCommand(entry,bytes,description){
+ if(entry.music){const m=entry.music;stopMusic(entry);while(m.writing)await new Promise(r=>setTimeout(r,30));}
  if(entry.busy)return;
  if(!entry.device.gatt.connected){notice.textContent='Disconnected. Scan again to reconnect.';return}
  entry.busy=true;render();
@@ -122,9 +142,53 @@ function effectPanel(d,item,connected){
  const speed=el('input');speed.type='range';speed.min=0;speed.max=100;speed.value=d.speed??50;speed.disabled=!connected||d.busy;const label=el('label','Effect speed: '+speed.value+'%');speed.oninput=()=>{label.firstChild.textContent='Effect speed: '+speed.value+'%'};speed.onchange=()=>{d.speed=Number(speed.value);lightCommand(d,[0x7e,4,2,d.speed,255,255,255,0,0xef],'Speed '+d.speed+'%')};label.append(speed);
  box.append(label);item.append(box);
 }
+// Browser-side audio analysis; uses the already tested RGB command, not undocumented music packets.
+function stopMusic(d){
+ const m=d.music;if(!m)return;d.music=null;m.cancelled=true;
+ clearInterval(m.timer);m.stream?.getTracks().forEach(t=>t.stop());
+ if(m.audio){m.audio.pause();m.audio.removeAttribute('src');m.audio.load()}
+ if(m.url)URL.revokeObjectURL(m.url);if(m.ctx)m.ctx.close().catch(()=>{});
+}
+async function startMusic(d,file){
+ if(!d.device.gatt.connected||d.busy||d.music)return;
+ const m={cancelled:false,level:0,hue:0,lastWrite:0};d.music=m;render();
+ try{
+ const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)throw Error('Audio analysis unavailable.');
+ m.ctx=new Audio();await m.ctx.resume();if(m.cancelled)return;
+ const analyser=m.ctx.createAnalyser();analyser.fftSize=1024;analyser.smoothingTimeConstant=.8;
+ if(file){m.url=URL.createObjectURL(file);} 
+ if(file){m.audio=document.createElement('audio');m.audio.src=m.url;m.audio.loop=false;
+ const source=m.ctx.createMediaElementSource(m.audio);source.connect(analyser);analyser.connect(m.ctx.destination);
+ m.audio.onended=()=>{stopMusic(d);render()};await m.audio.play();
+ }else{
+ const stream=await navigator.mediaDevices.getUserMedia({audio:true});if(m.cancelled){stream.getTracks().forEach(t=>t.stop());return}m.stream=stream;m.ctx.createMediaStreamSource(stream).connect(analyser);
+ }
+ if(m.cancelled)return;
+ const data=new Uint8Array(analyser.frequencyBinCount);m.timer=setInterval(async()=>{
+ if(m.cancelled||!d.device.gatt.connected||document.hidden){stopMusic(d);render();return}
+ if(d.busy||m.writing)return;analyser.getByteFrequencyData(data);
+ let total=0;for(let i=1;i<20;i++)total+=data[i];const energy=total/(19*255);
+ m.level=.7*m.level+.3*energy;m.hue=(m.hue+4+energy*14)%360;
+ const light=.15+.55*m.level;
+ const rgb=[0,120,240].map(offset=>Math.round(255*light*(.45+.55*(1+Math.cos((m.hue+offset)*Math.PI/180))/2)));
+ const packet=Uint8Array.from([0x7e,7,5,3,...rgb,16,0xef]);m.writing=true;
+ try{if(d.characteristic.properties.writeWithoutResponse)await d.characteristic.writeValueWithoutResponse(packet);else await d.characteristic.writeValueWithResponse(packet)}
+ catch(e){stopMusic(d);notice.textContent='Music Match stopped: '+e.message;render()}finally{m.writing=false}
+ },500);render();
+ }catch(e){stopMusic(d);notice.textContent='Music Match: '+e.message;render()}
+}
+function musicPanel(d,item,connected){
+ const box=el('details');box.open=!!d.musicOpen||!!d.music;box.ontoggle=()=>{d.musicOpen=box.open};box.append(el('summary','Music Match'));
+ box.append(el('p','Smooth sound-reactive colours using your phone microphone or an audio file. Audio stays on this device. Keep this page open; no flashing or strobe mode.'));
+ if(d.music){box.append(el('p','Music Match active / starting'),btn('Stop Music Match',()=>{stopMusic(d);render()}))}
+ else{const mic=btn('Start microphone',()=>startMusic(d));mic.disabled=!connected||d.busy;const label=el('label','Play a local music file');const file=el('input');file.type='file';file.accept='audio/*';file.disabled=!connected||d.busy;file.onchange=()=>{if(file.files[0])startMusic(d,file.files[0])};label.append(file);box.append(mic,label)}
+ item.append(box)
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){for(const d of bleLights.values())stopMusic(d);render()}});
  function bluetoothDashboard(){
- if(!bleLights.size)return;
+ if(!bleLights.size&&!savedLights.length)return;
  const a=section('Direct Bluetooth lights','Real controllers connected to this browser. Commands are not confirmed by the lamp; check the physical response.');
+ savedOfflinePanel(a);
  for(const [id,d] of bleLights){
  const item=el('article'),connected=d.device.gatt.connected;
  item.append(el('h3',d.name),el('p',connected?'Bluetooth connected':'Disconnected'),el('p',d.last));
@@ -134,8 +198,8 @@ function effectPanel(d,item,connected){
  on.disabled=off.disabled=!connected||d.busy;row.append(on,off);item.append(row);
  const l=el('label','Brightness (0–100%)'),s=el('input');s.type='range';s.min=0;s.max=100;s.value=d.brightness??50;s.disabled=!connected||d.busy;s.onchange=()=>{d.brightness=Number(s.value);lightCommand(d,[0x7e,7,1,d.brightness,255,255,255,0,0xef],'Brightness '+s.value+'%')};l.append(s);item.append(l);
  const cl=el('label','RGB colour'),c=el('input');c.type='color';c.value=d.color??'#ffffff';c.disabled=!connected||d.busy;c.onchange=()=>{d.color=c.value;lightCommand(d,[0x7e,7,5,3,...[1,3,5].map(i=>parseInt(c.value.slice(i,i+2),16)),16,0xef],'Colour '+c.value)};cl.append(c);item.append(cl);
- effectPanel(d,item,connected);
- item.append(btn('Rename',()=>{const n=prompt('Light name',d.name);if(n?.trim()){d.name=n.trim();render()}}),btn(connected?'Disconnect':'Reconnect',()=>{if(connected){d.device.gatt.disconnect();render()}else scanLight()}),btn('Remove',()=>{if(d.device.gatt.connected)d.device.gatt.disconnect();bleLights.delete(id);render()}));a.append(item)
+ effectPanel(d,item,connected);musicPanel(d,item,connected);
+ item.append(btn('Rename',()=>{const n=prompt('Light name',d.name);if(n?.trim()){d.name=n.trim();remember(d);render()}}),btn(connected?'Disconnect':'Reconnect',()=>{if(connected){stopMusic(d);d.auto=false;remember(d);d.device.gatt.disconnect();render()}else{attachLight(d.device).then(render).catch(e=>{notice.textContent='Reconnect failed: '+e.message})}}),btn('Remove',()=>{stopMusic(d);if(d.device.gatt.connected)d.device.gatt.disconnect();bleLights.delete(id);forget(id);render()}));a.append(item)
  }
  }
 function appRegistry(){
@@ -153,4 +217,4 @@ else if(tab==='Google Home'){const a=section('Not linked','Google Assistant inte
 else if(tab==='History'){section('Command history','Demo actions and discovery messages stored on this browser.');for(const h of history)section(h.text,h.time)}
 else{section('Install Zac’ Home','Open the browser menu and choose Install app or Add to Home Screen where supported.');section('Privacy','Demo data stays in this browser. Never enter access tokens into a public repository.');section('Connection status',bridge?'Bridge connected for this tab.':'No live bridge configured.')}
 }
-if('serviceWorker' in navigator&&import.meta.env.PROD)navigator.serviceWorker.register('./sw.js').catch(()=>{});render();
+if('serviceWorker' in navigator&&import.meta.env.PROD)navigator.serviceWorker.register('./sw.js').catch(()=>{});render();restoreLights();
