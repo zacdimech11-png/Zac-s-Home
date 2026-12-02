@@ -88,6 +88,22 @@ function liveDashboard(){
  }catch(e){notice.textContent='Bluetooth write failed: '+e.message}
  finally{await new Promise(r=>setTimeout(r,150));entry.busy=false;render()}
  }
+// MELK-OA10 effects based on documented controller commands, not vendor app code.
+// https://github.com/wporter82/lotus-lamp-python/blob/main/docs/PROTOCOL.md
+const effectGroups=[['Basic',[0,1,2,...range(77,88),...range(181,212)]],['Transitions',range(3,22)],['Tail',range(23,38)],['Water',range(39,56)],['Curtain',range(57,76)],['Forward run',[...range(89,141,2),...range(167,179,2)]],['Reverse run',[...range(90,142,2),...range(168,180,2)]],['Flow',range(143,166)]];
+function range(a,b,step=1){return Array.from({length:Math.floor((b-a)/step)+1},(_,i)=>a+i*step)}
+function effectPanel(d,item,connected){
+ const box=el('details');box.open=!!d.effectsOpen;box.ontoggle=()=>{d.effectsOpen=box.open};box.append(el('summary','Lighting effects and speed'));
+ box.append(el('p','Experimental modes for this controller family. Some effects flash; avoid them if anyone nearby is sensitive to flashing lights. Mode numbers may differ by firmware.'));
+ const category=el('select'),mode=el('select');category.setAttribute('aria-label','Effect category');mode.setAttribute('aria-label','Effect');for(const [i,g] of effectGroups.entries()){const o=el('option',g[0]);o.value=i;category.append(o)}
+ category.value=String(d.effectCategory??0);
+ const populate=()=>{mode.replaceChildren();for(const id of effectGroups[Number(category.value)][1]){const o=el('option',id===0?'Auto play':id===1?'Magic forward':id===2?'Magic back':'Effect '+id);o.value=id;mode.append(o)}if([...mode.options].some(o=>o.value===String(d.effectId)))mode.value=String(d.effectId);else d.effectId=Number(mode.value)};
+ populate();category.onchange=()=>{d.effectCategory=Number(category.value);populate()};mode.onchange=()=>{d.effectId=Number(mode.value)};
+ const apply=btn('Apply effect',()=>{d.effectId=Number(mode.value);lightCommand(d,[0x7e,7,3,d.effectId,255,255,255,0,0xef],'Effect '+d.effectId)});
+ apply.disabled=category.disabled=mode.disabled=!connected||d.busy;
+ const speed=el('input');speed.type='range';speed.min=0;speed.max=100;speed.value=d.speed??50;speed.disabled=!connected||d.busy;const label=el('label','Effect speed: '+speed.value+'%');speed.oninput=()=>{label.firstChild.textContent='Effect speed: '+speed.value+'%'};speed.onchange=()=>{d.speed=Number(speed.value);lightCommand(d,[0x7e,4,2,d.speed,255,255,255,0,0xef],'Speed '+d.speed+'%')};label.append(speed);
+ box.append(category,mode,apply,label);item.append(box);
+}
  function bluetoothDashboard(){
  if(!bleLights.size)return;
  const a=section('Direct Bluetooth lights','Real controllers connected to this browser. Commands are not confirmed by the lamp; check the physical response.');
@@ -98,8 +114,9 @@ function liveDashboard(){
  const on=btn('Turn on',()=>lightCommand(d,[0x7e,4,4,1,255,255,255,0,0xef],'Power on'));
  const off=btn('Turn off',()=>lightCommand(d,[0x7e,4,4,0,0,0,255,0,0xef],'Power off'));
  on.disabled=off.disabled=!connected||d.busy;row.append(on,off);item.append(row);
- const l=el('label','Brightness (0–100%)'),s=el('input');s.type='range';s.min=0;s.max=100;s.value=50;s.disabled=!connected||d.busy;s.onchange=()=>lightCommand(d,[0x7e,7,1,Number(s.value),255,255,255,0,0xef],'Brightness '+s.value+'%');l.append(s);item.append(l);
- const cl=el('label','RGB colour'),c=el('input');c.type='color';c.value='#ffffff';c.disabled=!connected||d.busy;c.onchange=()=>lightCommand(d,[0x7e,7,5,3,...[1,3,5].map(i=>parseInt(c.value.slice(i,i+2),16)),16,0xef],'Colour '+c.value);cl.append(c);item.append(cl);
+ const l=el('label','Brightness (0–100%)'),s=el('input');s.type='range';s.min=0;s.max=100;s.value=d.brightness??50;s.disabled=!connected||d.busy;s.onchange=()=>{d.brightness=Number(s.value);lightCommand(d,[0x7e,7,1,d.brightness,255,255,255,0,0xef],'Brightness '+s.value+'%')};l.append(s);item.append(l);
+ const cl=el('label','RGB colour'),c=el('input');c.type='color';c.value=d.color??'#ffffff';c.disabled=!connected||d.busy;c.onchange=()=>{d.color=c.value;lightCommand(d,[0x7e,7,5,3,...[1,3,5].map(i=>parseInt(c.value.slice(i,i+2),16)),16,0xef],'Colour '+c.value)};cl.append(c);item.append(cl);
+ effectPanel(d,item,connected);
  item.append(btn('Rename',()=>{const n=prompt('Light name',d.name);if(n?.trim()){d.name=n.trim();render()}}),btn(connected?'Disconnect':'Reconnect',()=>{if(connected){d.device.gatt.disconnect();render()}else scanLight()}),btn('Remove',()=>{if(d.device.gatt.connected)d.device.gatt.disconnect();bleLights.delete(id);render()}));a.append(item)
  }
  }
