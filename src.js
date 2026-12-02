@@ -155,7 +155,7 @@ async function startMusic(d,file){
  try{
  const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)throw Error('Audio analysis unavailable.');
  m.ctx=new Audio();await m.ctx.resume();if(m.cancelled)return;
- const analyser=m.ctx.createAnalyser();analyser.fftSize=1024;analyser.smoothingTimeConstant=.8;
+ const analyser=m.ctx.createAnalyser();analyser.fftSize=1024;analyser.smoothingTimeConstant=.35;
  if(file){m.url=URL.createObjectURL(file);} 
  if(file){m.audio=document.createElement('audio');m.audio.src=m.url;m.audio.loop=false;
  const source=m.ctx.createMediaElementSource(m.audio);source.connect(analyser);analyser.connect(m.ctx.destination);
@@ -167,22 +167,47 @@ async function startMusic(d,file){
  const data=new Uint8Array(analyser.frequencyBinCount);m.timer=setInterval(async()=>{
  if(m.cancelled||!d.device.gatt.connected||document.hidden){stopMusic(d);render();return}
  if(d.busy||m.writing)return;analyser.getByteFrequencyData(data);
- let total=0;for(let i=1;i<20;i++)total+=data[i];const energy=total/(19*255);
- m.level=.7*m.level+.3*energy;m.hue=(m.hue+4+energy*14)%360;
- const light=.15+.55*m.level;
+ let total=0;const bins=Math.max(2,Math.floor(240/(m.ctx.sampleRate/analyser.fftSize)));for(let i=1;i<=bins;i++)total+=data[i];const gain=.5+((d.micSensitivity??50)/100)*2;const energy=Math.min(1,total/(bins*255)*gain);
+ m.level=.45*m.level+.55*energy;m.hue=(m.hue+energy*9)%360;
+ const light=.12+.65*m.level;
  const rgb=[0,120,240].map(offset=>Math.round(255*light*(.45+.55*(1+Math.cos((m.hue+offset)*Math.PI/180))/2)));
  const packet=Uint8Array.from([0x7e,7,5,3,...rgb,16,0xef]);m.writing=true;
  try{if(d.characteristic.properties.writeWithoutResponse)await d.characteristic.writeValueWithoutResponse(packet);else await d.characteristic.writeValueWithResponse(packet)}
  catch(e){stopMusic(d);notice.textContent='Music Match stopped: '+e.message;render()}finally{m.writing=false}
- },500);render();
+ },200);render();
  }catch(e){stopMusic(d);notice.textContent='Music Match: '+e.message;render()}
 }
+// Device microphone command IDs and frame format: https://github.com/l0lsec/LotusLampX/blob/main/cli/protocol.py
+async function deviceMic(d,on){
+ if(d.busy||!d.device.gatt.connected)return;
+ const m=d.music;stopMusic(d);d.busy=true;render();
+ try{
+ while(m?.writing)await new Promise(r=>setTimeout(r,25));
+ const packet=Uint8Array.from([0x7e,7,7,on?1:0,255,255,255,0,0xef]);
+ if(d.characteristic.properties.writeWithoutResponse)await d.characteristic.writeValueWithoutResponse(packet);else await d.characteristic.writeValueWithResponse(packet);
+ d.nativeMic=on;d.musicOpen=true;d.last='Device MIC '+(on?'enabled':'disabled')+' command sent — verify at lamp';log(d.name+': '+d.last);
+ }catch(e){notice.textContent='Device MIC failed: '+e.message}finally{d.busy=false;render()}
+}
 function musicPanel(d,item,connected){
- const box=el('details');box.open=!!d.musicOpen||!!d.music;box.ontoggle=()=>{d.musicOpen=box.open};box.append(el('summary','Music Match'));
- box.append(el('p','Smooth sound-reactive colours using your phone microphone or an audio file. Audio stays on this device. Keep this page open; no flashing or strobe mode.'));
- if(d.music){box.append(el('p','Music Match active / starting'),btn('Stop Music Match',()=>{stopMusic(d);render()}))}
- else{const mic=btn('Start microphone',()=>startMusic(d));mic.disabled=!connected||d.busy;const label=el('label','Play a local music file');const file=el('input');file.type='file';file.accept='audio/*';file.disabled=!connected||d.busy;file.onchange=()=>{if(file.files[0])startMusic(d,file.files[0])};label.append(file);box.append(mic,label)}
- item.append(box)
+ const box=el('details');box.open=!!d.musicOpen||!!d.music||!!d.nativeMic;box.ontoggle=()=>{d.musicOpen=box.open};box.append(el('summary','Music Match'));
+ const tabs=el('div',undefined,'row');const source=d.musicSource||'Device MIC';
+ for(const name of ['Device MIC','Phone MIC','Music']){const b=btn(name,()=>{d.musicSource=name;d.musicOpen=true;render()});b.classList.toggle('active',name===source);tabs.append(b)}box.append(tabs);
+ const sensitivity=el('input');sensitivity.type='range';sensitivity.min=0;sensitivity.max=100;sensitivity.value=d.micSensitivity??50;
+ const label=el('label','Sensitivity: '+sensitivity.value+'%');label.append(sensitivity);
+ sensitivity.oninput=()=>{d.micSensitivity=Number(sensitivity.value);label.firstChild.textContent='Sensitivity: '+sensitivity.value+'%'};
+ sensitivity.onchange=()=>{if(source==='Device MIC'&&connected&&d.nativeMic)lightCommand(d,[0x7e,7,6,Math.round(d.micSensitivity*255/100),255,255,255,0,0xef],'Device MIC sensitivity '+d.micSensitivity+'%')};
+ if(source==='Device MIC'){
+ box.append(el('p','Uses the microphone inside a compatible light controller. No phone microphone permission needed. The lamp may continue reacting after disconnecting.'));
+ const b=btn(d.nativeMic?'Stop Device MIC':'Start Device MIC',()=>deviceMic(d,!d.nativeMic));b.disabled=!connected||d.busy;box.append(b);
+ if(d.nativeMic)box.append(el('p','Device MIC command sent. Check the physical light.'));
+ }else{
+ box.append(el('p','Audio is analysed locally while this page is open. Smooth colour response without strobe effects.'));
+ if(d.music){box.append(el('p','Sound match active / starting'),btn('Stop Music Match',()=>{stopMusic(d);render()}))}
+ else if(source==='Phone MIC'){const b=btn('Start Phone MIC',()=>{d.musicOpen=true;startMusic(d)});b.disabled=!connected||d.busy||!!d.nativeMic;box.append(b)}
+ else{const l=el('label','Select a local audio file'),file=el('input');file.type='file';file.accept='audio/*';file.disabled=!connected||d.busy||!!d.nativeMic;file.onchange=()=>{if(file.files[0]){d.musicOpen=true;startMusic(d,file.files[0])}};l.append(file);box.append(l)}
+ if(d.nativeMic)box.append(btn('Stop Device MIC first',()=>deviceMic(d,false)));
+ }
+ sensitivity.disabled=!connected||d.busy;box.append(label);item.append(box)
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden){for(const d of bleLights.values())stopMusic(d);render()}});
  function bluetoothDashboard(){
